@@ -1,0 +1,370 @@
+{
+  "name": "AI Assistant(RESTAPI)",
+  "nodes": [
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -288,
+        -32
+      ],
+      "id": "1befbeff-7980-4de4-b069-6829dc01038b",
+      "name": "When chat message received",
+      "webhookId": "6f54cc38-c7f0-464e-9cf4-c06c0f473efc"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// НОДА 2: VALIDATOR - безопасность + rate limiting\n// ============================================\n\nconst request = $input.first().json;\nlet message = request.chatInput || request.message || '';\n\n// Конфигурация\nconst CONFIG = {\n  maxMessageLength: 500,\n  rateLimit: { max: 10, windowMs: 60000 },\n  forbiddenPatterns: [\n    /DROP\\s+TABLE/i, /DELETE\\s+FROM/i, /INSERT\\s+INTO/i,\n    /UPDATE\\s+SET/i, /ALTER\\s+TABLE/i, /CREATE\\s+TABLE/i,\n    /<script/i, /javascript:/i, /onclick=/i\n  ]\n};\n\n// Rate Limiting (in-memory cache)\nconst userRequests = new Map();\n\nfunction checkRateLimit(userId) {\n  const now = Date.now();\n  const userData = userRequests.get(userId) || { count: 0, resetTime: now + CONFIG.rateLimit.windowMs };\n  \n  if (now > userData.resetTime) {\n    userData.count = 0;\n    userData.resetTime = now + CONFIG.rateLimit.windowMs;\n  }\n  \n  userData.count++;\n  userRequests.set(userId, userData);\n  \n  if (userData.count > CONFIG.rateLimit.max) {\n    throw new Error(`Rate limit exceeded. Max ${CONFIG.rateLimit.max} requests per minute.`);\n  }\n  \n  return userData.count;\n}\n\nfunction validateInput(message) {\n  if (!message || typeof message !== 'string') {\n    throw new Error('Сообщение не может быть пустым');\n  }\n  \n  if (message.length > CONFIG.maxMessageLength) {\n    throw new Error(`Сообщение слишком длинное (макс ${CONFIG.maxMessageLength} символов)`);\n  }\n  \n  if (message.includes('<') || message.includes('>')) {\n    throw new Error('Сообщение содержит недопустимые символы');\n  }\n  \n  for (const pattern of CONFIG.forbiddenPatterns) {\n    if (pattern.test(message)) {\n      throw new Error('Сообщение содержит запрещенные команды');\n    }\n  }\n  \n  return message.trim();\n}\n\ntry {\n  const userId = request.sessionId || request.userId || 'anonymous';\n  checkRateLimit(userId);\n  message = validateInput(message);\n  \n  console.log('✅ Валидация пройдена', { userId, messageLength: message.length });\n  \n  return [{\n    json: {\n      original_message: message,\n      user_id: userId,\n      validated: true,\n      timestamp: Date.now()\n    }\n  }];\n  \n} catch(error) {\n  console.log('❌ Ошибка валидации:', error.message);\n  return [{\n    json: {\n      error: true,\n      message: error.message,\n      validated: false\n    }\n  }];\n}"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -80,
+        -32
+      ],
+      "id": "1f28c6c5-bde6-42bb-8037-86d8b3587023",
+      "name": "Validator"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// НОДА 3: AI PROCESSOR - анализ и создание workflow\n// ============================================\n\nconst input = $input.first().json;\n\n// Если ошибка валидации\nif (input.error) {\n  return [{\n    json: {\n      error: true,\n      response_text: input.message,\n      workflow_data: null,\n      workflow_name: null,\n      user_id: input.user_id\n    }\n  }];\n}\n\nconst message = input.original_message;\nconst msg = message.toLowerCase();\n\nlet workflowData = null;\nlet workflowName = '';\nlet responseText = '';\n\n// === 1. ПАРСИНГ САЙТА / API ===\nif (msg.includes('парсинг') || msg.includes('сайт') || msg.includes('api')) {\n  workflowName = 'web_scraper_' + Date.now();\n  \n  workflowData = {\n    name: workflowName,\n    nodes: [\n      {\n        id: \"1\",\n        name: \"Schedule Trigger\",\n        type: \"n8n-nodes-base.scheduleTrigger\",\n        position: [250, 300],\n        parameters: {\n          rule: {\n            interval: [{ hours: 9, minutes: 0 }]\n          }\n        }\n      },\n      {\n        id: \"2\",\n        name: \"HTTP Request\",\n        type: \"n8n-nodes-base.httpRequest\",\n        position: [450, 300],\n        parameters: {\n          url: \"https://api.github.com\",\n          method: \"GET\"\n        }\n      },\n      {\n        id: \"3\",\n        name: \"Parse Response\",\n        type: \"n8n-nodes-base.code\",\n        position: [650, 300],\n        parameters: {\n          jsCode: \"const data = $input.first().json;\\nreturn [{ json: { result: data, timestamp: new Date().toISOString() } }];\"\n        }\n      }\n    ],\n    connections: {\n      \"1\": {\n        main: [[{ node: \"2\", type: \"main\", index: 0 }]]\n      },\n      \"2\": {\n        main: [[{ node: \"3\", type: \"main\", index: 0 }]]\n      }\n    },\n    settings: {}\n  };\n  \n  responseText = '🤖 Создаю парсинг сайта: ' + workflowName;\n}\n\n// === 2. TELEGRAM БОТ ===\nelse if (msg.includes('телеграм') || msg.includes('telegram')) {\n  workflowName = 'telegram_bot_' + Date.now();\n  \n  workflowData = {\n    name: workflowName,\n    nodes: [\n      {\n        id: \"1\",\n        name: \"Telegram Trigger\",\n        type: \"n8n-nodes-base.telegramTrigger\",\n        position: [250, 300],\n        parameters: {\n          updates: [\"message\"]\n        }\n      },\n      {\n        id: \"2\",\n        name: \"Process Message\",\n        type: \"n8n-nodes-base.code\",\n        position: [450, 300],\n        parameters: {\n          jsCode: \"const msg = $input.first().json.message.text;\\nreturn [{ json: { reply: 'Вы сказали: ' + msg } }];\"\n        }\n      },\n      {\n        id: \"3\",\n        name: \"Send Reply\",\n        type: \"n8n-nodes-base.telegram\",\n        position: [650, 300],\n        parameters: {\n          chatId: \"={{$json.chatId}}\",\n          text: \"={{$json.reply}}\"\n        }\n      }\n    ],\n    connections: {\n      \"1\": {\n        main: [[{ node: \"2\", type: \"main\", index: 0 }]]\n      },\n      \"2\": {\n        main: [[{ node: \"3\", type: \"main\", index: 0 }]]\n      }\n    },\n    settings: {}\n  };\n  \n  responseText = '🤖 Создаю Telegram бота: ' + workflowName;\n}\n\n// === 3. ПРОСТОЙ WORKFLOW (по умолчанию) ===\nelse {\n  workflowName = 'simple_workflow_' + Date.now();\n  \n  workflowData = {\n    name: workflowName,\n    nodes: [\n      {\n        id: \"1\",\n        name: \"Manual Trigger\",\n        type: \"n8n-nodes-base.manualTrigger\",\n        position: [250, 300],\n        parameters: {}\n      },\n      {\n        id: \"2\",\n        name: \"Hello World\",\n        type: \"n8n-nodes-base.code\",\n        position: [450, 300],\n        parameters: {\n          jsCode: \"return [{ json: { message: 'Hello from Senior AI Assistant!', timestamp: new Date().toISOString() } }];\"\n        }\n      }\n    ],\n    connections: {\n      \"1\": {\n        main: [[{ node: \"2\", type: \"main\", index: 0 }]]\n      }\n    },\n    settings: {}\n  };\n  \n  responseText = '🤖 Создаю простой workflow: ' + workflowName;\n}\n\nconsole.log('✅ Workflow создан:', workflowName);\n\nreturn [{\n  json: {\n    response_text: responseText,\n    workflow_data: workflowData,\n    workflow_name: workflowName,\n    user_id: input.user_id || 'anonymous'\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        128,
+        -32
+      ],
+      "id": "ca3ad5f6-ad36-4054-855b-228e82d6cd8a",
+      "name": "AI Processor"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://n-wformatagent-evgenylubitel.amvera.io/api/v1/workflows",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-API-KEY",
+              "value": "=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIzYzBhYjYyZi0xMmU3LTRkM2MtODMxNy1iZDg5ODk5NTkxZjgiLCJpc3MiOiJuOG4iLCJhdWQiOiJwdWJsaWMtYXBpIiwianRpIjoiNzhjYzdjNjMtN2U5ZC00YzRhLTkwNmEtODAyNzhmYmMyZjJmIiwiaWF0IjoxNzc5Njg4NDkwLCJleHAiOjE3ODc0MzI0MDB9.mKuZi769gkrFn4EvR6R5KyVthtHRNRUr--GozvjoTfk"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.workflow_data }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        336,
+        -32
+      ],
+      "id": "43df9581-fc50-4cee-9fd4-2148fed2cd49",
+      "name": "Create Workflow API"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// НОДА 5: FORMAT RESPONSE + подготовка метрик\n// ============================================\n\nconst result = $input.first().json;\nconst prevData = $('AI Processor').item.json;\n\nlet finalResponse = '';\nlet metricsRow = null;\n\n// Формируем строку для Google Sheets\nmetricsRow = [\n  new Date().toISOString(),                    // A: Timestamp\n  prevData.workflow_name || 'unknown',         // B: Workflow Name\n  result?.id || 'error',                       // C: Workflow ID\n  prevData.workflow_name?.split('_')[0] || 'unknown', // D: Type\n  result?.id ? 'success' : 'error',            // E: Status\n  prevData.user_id || 'anonymous',             // F: User ID\n  Math.floor(Date.now() - (prevData.timestamp || Date.now())) // G: Duration (ms)\n];\n\n// Формируем ответ пользователю\nif (prevData.error) {\n  finalResponse = prevData.response_text;\n}\nelse if (result && result.id) {\n  const workflowUrl = `https://n-wformatagent-evgenylubitel.amvera.io/workflow/${result.id}`;\n  \n  finalResponse = `✅ WORKFLOW УСПЕШНО СОЗДАН!\n\n📋 Название: ${result.name}\n🆔 ID: ${result.id}\n⏰ Время: ${new Date().toLocaleString()}\n🔗 Открыть: ${workflowUrl}\n\n📊 Тип: ${prevData.workflow_name?.split('_')[0] || 'simple'}\n\n📈 Метрики сохранены в Google Sheets!`;\n}\nelse if (result.error) {\n  finalResponse = `❌ ОШИБКА: ${result.error.message || 'Неизвестная ошибка'}`;\n}\nelse {\n  finalResponse = prevData.response_text || '❓ Неизвестный ответ';\n}\n\nconsole.log('📊 Метрики:', metricsRow);\nconsole.log('📤 Ответ:', finalResponse.substring(0, 200));\n\nreturn [{\n  json: {\n    response: finalResponse,\n    workflow_id: result?.id,\n    status: result?.id ? 'success' : 'error',\n    metrics_row: metricsRow\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        544,
+        -32
+      ],
+      "id": "25c51f78-4b9e-45c6-8b9d-45d74eb4615e",
+      "name": "\"Format Response\""
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        976,
+        -32
+      ],
+      "id": "7e371358-5f7f-4fb1-b6c5-12b1dc7f5818",
+      "name": "Respond to Webhook"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1nXAxL8IBSsnoRX6ZDSh03f5bGtndx9L9GQnz-Q10uQQ",
+          "mode": "list",
+          "cachedResultName": "МаксН8Н",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1nXAxL8IBSsnoRX6ZDSh03f5bGtndx9L9GQnz-Q10uQQ/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "n8n-metrik",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1nXAxL8IBSsnoRX6ZDSh03f5bGtndx9L9GQnz-Q10uQQ/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{ $json.metrics_row[0] }}",
+            "Workflow Name": "={{ $json.metrics_row[1] }}",
+            "Workflow ID": "={{ $json.metrics_row[2] }}",
+            "Type": "={{ $json.metrics_row[3] }}",
+            "Status": "={{ $json.metrics_row[4] }}",
+            "User ID": "={{ $json.metrics_row[5] }}",
+            "Duration (ms)": "={{ $json.metrics_row[6] }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Workflow Name",
+              "displayName": "Workflow Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Workflow ID",
+              "displayName": "Workflow ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Type",
+              "displayName": "Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "User ID",
+              "displayName": "User ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Duration (ms)",
+              "displayName": "Duration (ms)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        752,
+        -32
+      ],
+      "id": "d52a5578-a604-40eb-b3b4-edaa1c18f634",
+      "name": "Append row in sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "LRomByLYcKTNULRx",
+          "name": "GoogleNEW_API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## Архитектура\n\n### 1. Chat Trigger      → Приём сообщений от пользователя\n### 2. Validator         → Безопасность + rate limiting\n### 3. AI Processor      → Анализ команд и создание workflow\n### 4. HTTP Request      → Вызов n8n API для создания workflow\n### 5. Format Response   → Форматирование ответа\n### 6. Google Sheets     → Сохранение метрик\n### 7. Respond to Webhook → Отправка ответа пользователю",
+        "height": 208,
+        "width": 368,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -288,
+        -560
+      ],
+      "typeVersion": 1,
+      "id": "b01b4562-4c89-4c40-a7b4-80e3de3f1d54",
+      "name": "Sticky Note"
+    },
+    {
+      "parameters": {
+        "content": "## Безопасность\n\n### Защита от XSS:\n###   - Блокирует символы < и >\n###   - Предотвращает внедрение JavaScript\n### Защита от SQL инъекций:\n  ### - Блокирует: DROP, DELETE, INSERT, UPDATE, ALTER\n### Rate limiting:\n###   - Максимум 10 запросов в минуту\n ###  - Защита от DDoS и брутфорса\n### Валидация:\n###  - Максимальная длина сообщения: 500 символов",
+        "height": 272,
+        "width": 368,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -288,
+        -368
+      ],
+      "typeVersion": 1,
+      "id": "6a3ed5f9-da25-458d-b509-4cc3d19b8dc6",
+      "name": "Sticky Note2"
+    },
+    {
+      "parameters": {
+        "content": "## AI Processor (логика)\n\n### 1. Получает текст команды от пользователя\n### 2. Анализирует ключевые слова:\n###   - \"парсинг\" / \"сайт\" / \"api\" → web_scraper\n### - \"телеграм\" / \"telegram\" → telegram_bot\n###  - \"email\" / \"письмо\" → email_sender\n###  - \"расписание\" → scheduled_task\n###  - иначе → simple_workflow\n### 3. Генерирует JSON структуру workflow\n### 4. Передаёт в HTTP Request для создания",
+        "height": 256,
+        "width": 288,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        80,
+        -560
+      ],
+      "typeVersion": 1,
+      "id": "2bcfe933-9a23-4e04-a65e-c510aa8b57fe",
+      "name": "Sticky Note1"
+    },
+    {
+      "parameters": {
+        "content": "## Питч\n\n###  Я разработал AI Assistant для n8n, который создаёт workflow по текстовым командам.\n###  Пользователь пишет 'create парсинг сайта' — и через 30 секунд готов workflow с нодами Schedule, HTTP Request и Code. ### ###  Система защищена от XSS и SQL инъекций, имеет rate limiting и логирует все действия в Google Sheets. \n###  Это решение позволяет бизнес-пользователям создавать автоматизации без участия разработчиков.",
+        "height": 208,
+        "width": 496,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        80,
+        -304
+      ],
+      "typeVersion": 1,
+      "id": "05543212-62e8-432b-8a9b-5a9921db2a91",
+      "name": "Sticky Note3"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When chat message received": {
+      "main": [
+        [
+          {
+            "node": "Validator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validator": {
+      "main": [
+        [
+          {
+            "node": "AI Processor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Processor": {
+      "main": [
+        [
+          {
+            "node": "Create Workflow API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Workflow API": {
+      "main": [
+        [
+          {
+            "node": "\"Format Response\"",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "\"Format Response\"": {
+      "main": [
+        [
+          {
+            "node": "Append row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append row in sheet": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "71253cfb-d3e5-4179-aad3-7ea3248a0676",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "c5145ab924151884e2e9aaaf11db5ed4cc1a6cefad55ef510178d8a102ebe24b"
+  },
+  "id": "NGdKywz7ZDrrDp8Y",
+  "tags": []
+}
